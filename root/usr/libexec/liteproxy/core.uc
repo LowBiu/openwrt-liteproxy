@@ -990,6 +990,7 @@ function generate_config(st) {
 
 	let has_cn_rs = false;
 	let has_priv_rs = false;
+	let has_apple_cn_rs = false;
 	for (let rs in st.rulesets) {
 		if (!rs.enabled || !rs.id || !rs.url) continue;
 		let ext = (rs.format == 'yaml' || rs.format == 'text') ? rs.format : 'mrs';
@@ -1006,8 +1007,9 @@ function generate_config(st) {
 		let rline = `RULE-SET,${rs.id},${target}`;
 		if (rs.behavior == 'ipcidr') rline += ',no-resolve';
 		push(rules, rline);
-		if (rs.id == 'cn' && rs.behavior == 'domain') has_cn_rs = true;
-		if (rs.id == 'private' && rs.behavior == 'domain') has_priv_rs = true;
+		if (rs.id == 'cn' && rs.behavior == 'domain' && target == 'DIRECT') has_cn_rs = true;
+		if (rs.id == 'private' && rs.behavior == 'domain' && target == 'DIRECT') has_priv_rs = true;
+		if (rs.id == 'apple_cn' && rs.behavior == 'domain' && target == 'DIRECT') has_apple_cn_rs = true;
 	}
 
 	let final_act = resolve_action(s.final_action || 'PROXY');
@@ -1016,6 +1018,18 @@ function generate_config(st) {
 	let ns_policy = {};
 	if (has_priv_rs) ns_policy['rule-set:private'] = direct_dns;
 	if (has_cn_rs) ns_policy['rule-set:cn'] = direct_dns;
+	if (has_apple_cn_rs) ns_policy['rule-set:apple_cn'] = direct_dns;
+
+	// In rule mode, bypass Fake-IP for CN/private domains so real China IPs hit kernel @cn_ip bypass & HW offload!
+	let fif = [];
+	if (st.mode == 'rule') {
+		if (has_priv_rs) push(fif, 'rule-set:private');
+		if (has_cn_rs) push(fif, 'rule-set:cn');
+		if (has_apple_cn_rs) push(fif, 'rule-set:apple_cn');
+	}
+	for (let fitem in (d.fake_ip_filter || ['*.lan', '*.local'])) {
+		push(fif, fitem);
+	}
 
 	let dns_cfg = {
 		enable: true,
@@ -1023,7 +1037,7 @@ function generate_config(st) {
 		ipv6: !!d.ipv6,
 		'enhanced-mode': (d.enhanced_mode == 'redir-host') ? 'redir-host' : 'fake-ip',
 		'fake-ip-range': '198.18.0.1/16',
-		'fake-ip-filter': d.fake_ip_filter || ['*.lan', '*.local'],
+		'fake-ip-filter': fif,
 		'default-nameserver': default_ns,
 		'proxy-server-nameserver': direct_dns,
 		'direct-nameserver': direct_dns,
@@ -1086,7 +1100,9 @@ function generate_config(st) {
 		`MEM_LIMIT_MB=${s.mem_limit_mb || 36}`,
 		`BLOCK_QUIC=${(s.block_quic && st.mode != 'direct') ? 1 : 0}`,
 		`BYPASS_IPS="${join(', ', bypass_list)}"`,
-		`IPV6_ENABLE=${d.ipv6 ? 1 : 0}`
+		`IPV6_ENABLE=${d.ipv6 ? 1 : 0}`,
+		`PROXY_MODE=${st.mode || 'rule'}`,
+		`BYPASS_CN=${(st.mode == 'rule' && has_cn_rs) ? 1 : 0}`
 	];
 	fs.writefile(ENV_PATH, join('\n', env_txt) + '\n');
 

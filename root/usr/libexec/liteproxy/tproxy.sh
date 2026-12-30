@@ -25,6 +25,14 @@ start_rules() {
 	BLOCK_QUIC="${BLOCK_QUIC:-1}"
 	BYPASS_IPS="${BYPASS_IPS:-}"
 	IPV6_ENABLE="${IPV6_ENABLE:-0}"
+	PROXY_MODE="${PROXY_MODE:-rule}"
+	BYPASS_CN="${BYPASS_CN:-1}"
+	CN_FILE="/etc/liteproxy/rules/cn_ipv4.txt"
+
+	# In direct mode, skip TProxy completely so traffic runs at 100% HW offload line rate
+	if [ "$PROXY_MODE" = "direct" ]; then
+		TPROXY_ENABLED="0"
+	fi
 
 	if [ "$TPROXY_ENABLED" != "1" ] && [ "$DNS_HIJACK" != "1" ]; then
 		return 0
@@ -39,6 +47,11 @@ start_rules() {
 		fi
 	fi
 
+	USE_CN_SET="0"
+	if [ "$TPROXY_ENABLED" = "1" ] && [ "$BYPASS_CN" = "1" ] && [ -s "$CN_FILE" ]; then
+		USE_CN_SET="1"
+	fi
+
 	NFT_FILE="/var/run/liteproxy/rules.nft"
 	{
 		echo "table inet $TABLE {"
@@ -48,6 +61,17 @@ start_rules() {
 			echo "    type ipv4_addr"
 			echo "    flags interval"
 			echo "    elements = { $BYPASS_IPS }"
+			echo "  }"
+		fi
+
+		if [ "$USE_CN_SET" = "1" ]; then
+			echo "  set cn_ip {"
+			echo "    type ipv4_addr"
+			echo "    flags interval"
+			echo "    auto-merge"
+			printf "    elements = { "
+			awk '/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/{if(c++)printf ", "; printf "%s",$0}' "$CN_FILE"
+			echo " }"
 			echo "  }"
 		fi
 
@@ -73,6 +97,7 @@ start_rules() {
 			echo "    meta l4proto { tcp, udp } th dport 53 return"
 			echo "    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } return"
 			echo "    ip6 daddr { ::1/128, fc00::/7, fe80::/10, ff00::/8 } return"
+			[ "$USE_CN_SET" = "1" ] && echo "    ip daddr @cn_ip return"
 			if [ "$BLOCK_QUIC" = "1" ]; then
 				echo "    udp dport 443 reject"
 			fi

@@ -150,12 +150,10 @@ const methods = {
 			lp.save_state(st);
 			let rt = lp.get_runtime_info(st);
 			if (rt.running) {
+				// Regenerate config & refresh nft rules so kernel @cn_ip bypass toggles accurately between rule/global/direct
+				lp.generate_config(st);
 				clash_api_patch(st.settings.api_port || 9095, '/configs', { mode: m });
-				// If switching to/from direct with block_quic enabled, refresh nft rules
-				if ((prev == 'direct' || m == 'direct') && st.settings.block_quic) {
-					lp.generate_config(st);
-					system(['/usr/libexec/liteproxy/tproxy.sh', 'restart']);
-				}
+				system(['/usr/libexec/liteproxy/tproxy.sh', 'restart']);
 			}
 			return { ok: true, state: st, runtime: lp.get_runtime_info(st) };
 		}
@@ -570,6 +568,18 @@ const methods = {
 					push(details, `${rs.name}: 失败`);
 				}
 			}
+			// Also refresh kernel CN IPv4 bypass list for HW offload acceleration
+			let cn_dst = `${lp.PATHS.RULES_DIR}/cn_ipv4.txt`;
+			let cn_tmp = cn_dst + '.tmp';
+			let cn_url = 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/cn.list';
+			let cn_rc = system(`curl -sSLf --connect-timeout 6 --max-time 20 -o ${shell_quote(cn_tmp)} ${shell_quote(cn_url)} 2>/dev/null`);
+			if (cn_rc != 0 && rt.running) {
+				cn_rc = system(`curl -sSLf --connect-timeout 6 --max-time 20 -x http://127.0.0.1:${mixed} -o ${shell_quote(cn_tmp)} ${shell_quote(cn_url)} 2>/dev/null`);
+			}
+			let cn_st = fs.stat(cn_tmp);
+			if (cn_rc == 0 && cn_st && cn_st.size > 1000) fs.rename(cn_tmp, cn_dst);
+			else fs.unlink(cn_tmp);
+
 			if (rt.running && ok_cnt > 0) {
 				system(['/etc/init.d/liteproxy', 'restart']);
 			}
