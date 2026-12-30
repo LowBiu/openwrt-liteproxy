@@ -1,0 +1,90 @@
+#!/bin/sh
+
+ENV_FILE="/var/run/liteproxy/env.sh"
+TABLE="liteproxy"
+FWMARK="1"
+RT_TABLE="100"
+ROUTING_MARK="255"
+
+stop_rules() {
+	nft delete table inet "$TABLE" 2>/dev/null || true
+	while ip rule del fwmark "$FWMARK" table "$RT_TABLE" 2>/dev/null; do :; done
+	ip route flush table "$RT_TABLE" 2>/dev/null || true
+}
+
+start_rules() {
+	stop_rules
+	[ -f "$ENV_FILE" ] && . "$ENV_FILE"
+
+	TPROXY_ENABLED="${TPROXY_ENABLED:-1}"
+	TPROXY_PORT="${TPROXY_PORT:-7895}"
+	DNS_HIJACK="${DNS_HIJACK:-1}"
+	DNS_PORT="${DNS_PORT:-1053}"
+	BLOCK_QUIC="${BLOCK_QUIC:-1}"
+	BYPASS_IPS="${BYPASS_IPS:-}"
+
+	if [ "$TPROXY_ENABLED" != "1" ] && [ "$DNS_HIJACK" != "1" ]; then
+		return 0
+	fi
+
+	if [ "$TPROXY_ENABLED" = "1" ]; then
+		ip rule add fwmark "$FWMARK" table "$RT_TABLE" pref 100
+		ip route replace local 0.0.0.0/0 dev lo table "$RT_TABLE"
+	fi
+
+	NFT_FILE="/var/run/liteproxy/rules.nft"
+	{
+		echo "table inet $TABLE {"
+
+		if [ -n "$BYPASS_IPS" ]; then
+			echo "  set bypass_ips {"
+			echo "    type ipv4_addr"
+			echo "    flags interval"
+			echo "    elements = { $BYPASS_IPS }"
+			echo "  }"
+		fi
+
+		if [ "$DNS_HIJACK" = "1" ]; then
+			echo "  chain dns_prerouting {"
+			echo "    type nat hook prerouting priority dstnat - 10; policy accept;"
+			echo "    iifname != \"br-lan\" return"
+			[ -n "$BYPASS_IPS" ] && echo "    ip saddr @bypass_ips return"
+			echo "    meta l4proto { tcp, udp } th dport 53 redirect to :$DNS_PORT"
+			echo "  }"
+		fi
+
+		if [ "$TPROXY_ENABLED" = "1" ]; then
+			echo "  chain prerouting {"
+			echo "    type filter hook prerouting priority mangle; policy accept;"
+			echo "    meta mark $ROUTING_MARK return"
+			echo "    iifname \"lo\" meta mark $FWMARK meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:$TPROXY_PORT accept"
+			echo "    iifname != \"br-lan\" return"
+			[ -n "$BYPASS_IPS" ] && echo "    ip saddr @bypass_ips return"
+			echo "    meta l4proto { tcp, udp } th dport 53 return"
+			echo "    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } return"
+			if [ "$BLOCK_QUIC" = "1" ]; then
+				echo "    udp dport 443 reject"
+			fi
+			echo "    meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:$TPROXY_PORT meta mark set $FWMARK accept"
+			echo "  }"
+
+			echo "  chain output {"
+			echo "    type route hook output priority mangle; policy accept;"
+			echo "    meta mark $ROUTING_MARK return"
+			echo "    ip daddr 198.18.0.0/15 meta l4proto { tcp, udp } meta mark set $FWMARK accept"
+			echo "  }"
+		fi
+
+		echo "}"
+	} > "$NFT_FILE"
+
+	nft -f "$NFT_FILE"
+}
+
+case "$1" in
+	start) start_rules ;;
+	stop) stop_rules ;;
+	restart) start_rules ;;
+	status) nft list table inet "$TABLE" 2>/dev/null || echo "inactive" ;;
+	*) echo "Usage: $0 {start|stop|restart|status}" >&2; exit 1 ;;
+esac

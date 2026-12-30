@@ -1,0 +1,33 @@
+{
+	"luci-app-liteproxy": {
+		"description": "Grant ubus access for LiteProxy",
+		"read": {
+			"ubus": {
+				"luci.liteproxy": [ "get_state", "get_logs", "test_delays", "check_connectivity" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.liteproxy": [
+					"set_enabled",
+					"set_mode",
+					"select_node",
+					"import_nodes",
+					"set_node_group",
+					"rename_group",
+					"delete_node",
+					"add_subscription",
+					"update_subscription",
+					"delete_subscription",
+					"save_dns",
+					"save_rules",
+					"import_rules",
+					"import_github_rule",
+					"apply_preset",
+					"update_rulesets",
+					"save_settings"
+				]
+			}
+		}
+	}
+}

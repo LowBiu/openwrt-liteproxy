@@ -1,0 +1,651 @@
+'use strict';
+
+import * as fs from 'fs';
+import * as lp from '/usr/libexec/liteproxy/core.uc';
+
+function shell_quote(s) {
+	return "'" + replace(s + '', /'/g, "'\\''") + "'";
+}
+
+function curl_get(url, api_port, mixed_port) {
+	let cmd = `curl -sSL --connect-timeout 8 --max-time 25 -A "v2rayN/7.0" ${shell_quote(url)} 2>/dev/null`;
+	let p = fs.popen(cmd);
+	let body = '';
+	if (p) {
+		body = p.read('all') || '';
+		p.close();
+	}
+	if (!length(trim(body)) && mixed_port) {
+		let p2 = fs.popen(`curl -sSL --connect-timeout 8 --max-time 25 -x http://127.0.0.1:${mixed_port} -A "v2rayN/7.0" ${shell_quote(url)} 2>/dev/null`);
+		if (p2) {
+			body = p2.read('all') || '';
+			p2.close();
+		}
+	}
+	return body;
+}
+
+function restart_if_running(st) {
+	let rt = lp.get_runtime_info(st);
+	if (rt.running || st.enabled) {
+		system(['/etc/init.d/liteproxy', 'restart']);
+	}
+}
+
+function clash_api_patch(port, path, payload) {
+	let cmd = `curl -sS -X PATCH --connect-timeout 2 --max-time 3 -H "Content-Type: application/json" -d ${shell_quote(sprintf('%J', payload))} http://127.0.0.1:${port}${path} 2>&1`;
+	let p = fs.popen(cmd);
+	if (p) { p.read('all'); p.close(); }
+}
+
+function clash_api_put(port, path, payload) {
+	let cmd = `curl -sS -X PUT --connect-timeout 2 --max-time 3 -H "Content-Type: application/json" -d ${shell_quote(sprintf('%J', payload))} http://127.0.0.1:${port}${path} 2>&1`;
+	let p = fs.popen(cmd);
+	if (p) { p.read('all'); p.close(); }
+}
+
+function urlenc(s) {
+	let out = '';
+	s = s + '';
+	for (let i = 0; i < length(s); i++) {
+		let c = ord(s, i);
+		if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46 || c == 126) {
+			out += chr(c);
+		} else {
+			out += sprintf('%%%02X', c);
+		}
+	}
+	return out;
+}
+
+const methods = {
+	get_state: {
+		call: function() {
+			let st = lp.load_state();
+			let rt = lp.get_runtime_info(st);
+			return { state: st, runtime: rt };
+		}
+	},
+
+	set_enabled: {
+		args: { enabled: true },
+		call: function(req) {
+			let st = lp.load_state();
+			let en = !!req.args.enabled;
+			if (en && !length(st.nodes) && st.mode != 'direct') {
+				return { ok: false, error: '请先粘贴导入至少一个节点，再开启代理' };
+			}
+			st.enabled = en;
+			lp.save_state(st);
+			if (en) {
+				lp.generate_config(st);
+				let chk = fs.popen(`${lp.PATHS.MIHOMO_BIN} -d /etc/liteproxy -t -f ${lp.PATHS.CONFIG_PATH} 2>&1`);
+				let chk_out = chk ? (chk.read('all') || '') : '';
+				let rc = chk ? chk.close() : 1;
+				if (rc != 0) {
+					st.enabled = false;
+					lp.save_state(st);
+					return { ok: false, error: '配置校验失败: ' + trim(chk_out) };
+				}
+				system(['/etc/init.d/liteproxy', 'enable']);
+				system(['/etc/init.d/liteproxy', 'restart']);
+			} else {
+				system(['/etc/init.d/liteproxy', 'stop']);
+				system(['/etc/init.d/liteproxy', 'disable']);
+			}
+			return { ok: true, state: st, runtime: lp.get_runtime_info(st) };
+		}
+	},
+
+	set_mode: {
+		args: { mode: 'rule' },
+		call: function(req) {
+			let m = req.args.mode;
+			if (m != 'rule' && m != 'global' && m != 'direct') {
+				return { ok: false, error: '无效模式' };
+			}
+			let st = lp.load_state();
+			let prev = st.mode;
+			st.mode = m;
+			lp.save_state(st);
+			let rt = lp.get_runtime_info(st);
+			if (rt.running) {
+				clash_api_patch(st.settings.api_port || 9095, '/configs', { mode: m });
+				// If switching to/from direct with block_quic enabled, refresh nft rules
+				if ((prev == 'direct' || m == 'direct') && st.settings.block_quic) {
+					lp.generate_config(st);
+					system(['/usr/libexec/liteproxy/tproxy.sh', 'restart']);
+				}
+			}
+			return { ok: true, state: st, runtime: lp.get_runtime_info(st) };
+		}
+	},
+
+	select_node: {
+		args: { id: '' },
+		call: function(req) {
+			let st = lp.load_state();
+			let target = null;
+			for (let n in st.nodes) {
+				if (n.id == req.args.id) { target = n; break; }
+			}
+			if (!target) return { ok: false, error: '节点不存在' };
+			st.selected = target.id;
+			lp.save_state(st);
+			let rt = lp.get_runtime_info(st);
+			if (rt.running) {
+				clash_api_put(st.settings.api_port || 9095, '/proxies/PROXY', { name: target.name });
+			}
+			return { ok: true, state: st, runtime: lp.get_runtime_info(st) };
+		}
+	},
+
+	import_nodes: {
+		args: { text: '', group: '' },
+		call: function(req) {
+			let st = lp.load_state();
+			let parsed = lp.parse_nodes_bulk(req.args.text || '', null);
+			if (!length(parsed)) {
+				return { ok: false, error: '未识别到有效节点链接（支持 vless/vmess/trojan/ss/hysteria2/hy2/tuic/anytls/socks5 或 Base64 文本）' };
+			}
+			let grp = trim(req.args.group || '') || '默认分组';
+			for (let n in parsed) {
+				n.group = grp;
+				push(st.nodes, n);
+			}
+			lp.dedupe_node_names(st.nodes);
+			if (!length(st.selected) && length(st.nodes)) {
+				st.selected = st.nodes[0].id;
+			}
+			lp.save_state(st);
+			restart_if_running(st);
+			return { ok: true, added: length(parsed), state: st, runtime: lp.get_runtime_info(st) };
+		}
+	},
+
+	set_node_group: {
+		args: { id: '', group: '' },
+		call: function(req) {
+			let st = lp.load_state();
+			let grp = trim(req.args.group || '') || '默认分组';
+			let found = false;
+			for (let n in st.nodes) {
+				if (n.id == req.args.id) {
+					n.group = grp;
+					found = true;
+					break;
+				}
+			}
+			if (!found) return { ok: false, error: '节点不存在' };
+			lp.save_state(st);
+			return { ok: true, state: st, runtime: lp.get_runtime_info(st) };
+		}
+	},
+
+	rename_group: {
+		args: { old_name: '', new_name: '' },
+		call: function(req) {
+			let st = lp.load_state();
+			let old_n = trim(req.args.old_name || '') || '默认分组';
+			let new_n = trim(req.args.new_name || '');
+			if (!length(new_n)) return { ok: false, error: '分组名称不能为空' };
+			for (let n in st.nodes) {
+				let cur = trim(n.group || '') || '默认分组';
+				if (cur == old_n) n.group = new_n;
+			}
+			lp.save_state(st);
+			return { ok: true, state: st, runtime: lp.get_runtime_info(st) };
+		}
+	},
+
+	delete_node: {
+		args: { id: '' },
+		call: function(req) {
+			let st = lp.load_state();
+			if (req.args.id == '__ALL__') {
+				st.nodes = [];
+				st.selected = '';
+			} else {
+				let next = [];
+				for (let n in st.nodes) {
+					if (n.id != req.args.id) push(next, n);
+				}
+				st.nodes = next;
+				if (st.selected == req.args.id) {
+					st.selected = length(st.nodes) ? st.nodes[0].id : '';
+				}
+			}
+			lp.save_state(st);
+			if (length(st.nodes)) {
+				restart_if_running(st);
+			} else if (st.enabled) {
+				st.enabled = false;
+				lp.save_state(st);
+				system(['/etc/init.d/liteproxy', 'stop']);
+			}
+			return { ok: true, state: st, runtime: lp.get_runtime_info(st) };
+		}
+	},
+
+	add_subscription: {
+		args: { name: '', url: '' },
+		call: function(req) {
+			let url = trim(req.args.url || '');
+			if (substr(url, 0, 7) != 'http://' && substr(url, 0, 8) != 'https://') {
+				return { ok: false, error: '请输入有效的 http:// 或 https:// 订阅链接' };
+			}
+			let st = lp.load_state();
+			let sub_id = sprintf('sub_%x', time());
+			let name = trim(req.args.name || '') || '默认订阅';
+			let body = curl_get(url, st.settings.api_port, st.settings.mixed_port);
+			let parsed = lp.parse_nodes_bulk(body, sub_id);
+			if (!length(parsed)) {
+				return { ok: false, error: '订阅拉取失败或未包含可识别节点链接（暂支持 Base64/URI 订阅）' };
+			}
+			push(st.subscriptions, {
+				id: sub_id,
+				name: name,
+				url: url,
+				updated: time(),
+				count: length(parsed)
+			});
+			for (let n in parsed) {
+				n.group = name;
+				push(st.nodes, n);
+			}
+			lp.dedupe_node_names(st.nodes);
+			if (!length(st.selected) && length(st.nodes)) st.selected = st.nodes[0].id;
+			lp.save_state(st);
+			restart_if_running(st);
+			return { ok: true, added: length(parsed), state: st, runtime: lp.get_runtime_info(st) };
+		}
+	},
+
+	update_subscription: {
+		args: { id: '' },
+		call: function(req) {
+			let st = lp.load_state();
+			let sub = null;
+			for (let s in st.subscriptions) {
+				if (s.id == req.args.id) { sub = s; break; }
+			}
+			if (!sub) return { ok: false, error: '订阅不存在' };
+			let body = curl_get(sub.url, st.settings.api_port, st.settings.mixed_port);
+			let parsed = lp.parse_nodes_bulk(body, sub.id);
+			if (!length(parsed)) {
+				return { ok: false, error: '订阅更新失败或返回空节点' };
+			}
+			let kept = [];
+			for (let n in st.nodes) {
+				if (n.sub_id != sub.id) push(kept, n);
+			}
+			for (let n in parsed) {
+				n.group = sub.name;
+				push(kept, n);
+			}
+			st.nodes = kept;
+			lp.dedupe_node_names(st.nodes);
+			sub.updated = time();
+			sub.count = length(parsed);
+			let still_sel = false;
+			for (let n in st.nodes) {
+				if (n.id == st.selected) { still_sel = true; break; }
+			}
+			if (!still_sel) st.selected = length(st.nodes) ? st.nodes[0].id : '';
+			lp.save_state(st);
+			restart_if_running(st);
+			return { ok: true, count: length(parsed), state: st, runtime: lp.get_runtime_info(st) };
+		}
+	},
+
+	delete_subscription: {
+		args: { id: '' },
+		call: function(req) {
+			let st = lp.load_state();
+			let next_subs = [];
+			for (let s in st.subscriptions) {
+				if (s.id != req.args.id) push(next_subs, s);
+			}
+			let next_nodes = [];
+			for (let n in st.nodes) {
+				if (n.sub_id != req.args.id) push(next_nodes, n);
+			}
+			st.subscriptions = next_subs;
+			st.nodes = next_nodes;
+			let still_sel = false;
+			for (let n in st.nodes) { if (n.id == st.selected) still_sel = true; }
+			if (!still_sel) st.selected = length(st.nodes) ? st.nodes[0].id : '';
+			lp.save_state(st);
+			if (length(st.nodes)) restart_if_running(st);
+			return { ok: true, state: st, runtime: lp.get_runtime_info(st) };
+		}
+	},
+
+	save_dns: {
+		args: { dns: {} },
+		call: function(req) {
+			let st = lp.load_state();
+			let d = req.args.dns;
+			if (type(d) != 'object') return { ok: false, error: '参数错误' };
+			st.dns.hijack = !!d.hijack;
+			st.dns.enhanced_mode = (d.enhanced_mode == 'redir-host') ? 'redir-host' : 'fake-ip';
+			st.dns.ipv6 = !!d.ipv6;
+			if (type(d.direct_dns) == 'array') st.dns.direct_dns = d.direct_dns;
+			if (type(d.proxy_dns) == 'array') st.dns.proxy_dns = d.proxy_dns;
+			if (type(d.fake_ip_filter) == 'array') st.dns.fake_ip_filter = d.fake_ip_filter;
+			lp.save_state(st);
+			restart_if_running(st);
+			return { ok: true, state: st, runtime: lp.get_runtime_info(st) };
+		}
+	},
+
+	save_rules: {
+		args: { rulesets: [], custom_rules: [], final_action: 'PROXY' },
+		call: function(req) {
+			let st = lp.load_state();
+			if (type(req.args.rulesets) == 'array') st.rulesets = req.args.rulesets;
+			if (type(req.args.custom_rules) == 'array') st.custom_rules = req.args.custom_rules;
+			let fa = req.args.final_action;
+			if (fa == 'DIRECT' || fa == 'PROXY' || (fa && substr(fa, 0, 5) == 'NODE:')) {
+				st.settings.final_action = fa;
+			}
+			lp.save_state(st);
+			restart_if_running(st);
+			return { ok: true, state: st, runtime: lp.get_runtime_info(st) };
+		}
+	},
+
+	import_rules: {
+		args: { text: '' },
+		call: function(req) {
+			let st = lp.load_state();
+			let parsed = lp.parse_shadowrocket_rules(req.args.text || '', 'PROXY');
+			if (!length(parsed)) {
+				return { ok: false, error: '未识别到有效规则（示例：DOMAIN-SUFFIX,openai.com,PROXY）' };
+			}
+			for (let r in parsed) push(st.custom_rules, r);
+			lp.save_state(st);
+			restart_if_running(st);
+			return { ok: true, added: length(parsed), state: st, runtime: lp.get_runtime_info(st) };
+		}
+	},
+
+	import_github_rule: {
+		args: { url: '', name: '', action: 'PROXY', import_mode: 'ruleset' },
+		call: function(req) {
+			let raw_url = trim(req.args.url || '');
+			if (substr(raw_url, 0, 7) != 'http://' && substr(raw_url, 0, 8) != 'https://') {
+				return { ok: false, error: '请输入有效的 GitHub 或 http(s) 规则链接' };
+			}
+			let st = lp.load_state();
+			lp.ensure_dirs();
+			let rt = lp.get_runtime_info(st);
+			let mixed = st.settings.mixed_port || 7890;
+			let raw_act = req.args.action || 'PROXY';
+			let act = (raw_act == 'DIRECT' || raw_act == 'REJECT' || raw_act == 'PROXY' || substr(raw_act, 0, 5) == 'NODE:') ? raw_act : 'PROXY';
+			let imode = req.args.import_mode || 'ruleset';
+
+			let norm = lp.normalize_github_url(raw_url);
+			let candidates = [norm.mirror];
+			if (norm.ghproxy != norm.mirror) push(candidates, norm.ghproxy);
+			if (norm.raw != norm.mirror && norm.raw != norm.ghproxy) push(candidates, norm.raw);
+
+			let tmp = '/tmp/lp_gh_import.tmp';
+			fs.unlink(tmp);
+			let used_url = null;
+			for (let u in candidates) {
+				let rc = system(`curl -sSLf --connect-timeout 6 --max-time 20 -o ${shell_quote(tmp)} ${shell_quote(u)} 2>/dev/null`);
+				if (rc != 0 && rt.running) {
+					rc = system(`curl -sSLf --connect-timeout 6 --max-time 20 -x http://127.0.0.1:${mixed} -o ${shell_quote(tmp)} ${shell_quote(u)} 2>/dev/null`);
+				}
+				let fst = fs.stat(tmp);
+				if (rc == 0 && fst && fst.size > 8) {
+					used_url = u;
+					break;
+				}
+				fs.unlink(tmp);
+			}
+			if (!used_url) {
+				return { ok: false, error: '下载失败：请检查 GitHub 链接是否正确，或开启代理后重试' };
+			}
+
+			// Infer filename & format
+			let clean_u = replace(raw_url, /\?.*$/, '');
+			let fname = replace(clean_u, /^.*\//, '');
+			let nm = trim(req.args.name || '') || replace(fname, /\.(mrs|list|yaml|yml|conf|txt)$/i, '') || 'GitHub规则';
+			let lfname = lc(fname);
+
+			// If .conf or import_mode == 'custom', parse rules into custom_rules
+			if (imode == 'custom' || match(lfname, /\.conf$/)) {
+				let content = fs.readfile(tmp) || '';
+				fs.unlink(tmp);
+				let parsed = lp.parse_shadowrocket_rules(content, act);
+				if (!length(parsed)) {
+					return { ok: false, error: '文件中未解析出有效规则行（支持 DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / DST-PORT）' };
+				}
+				// Limit single bulk import to 500 rules to keep UI & RAM snappy
+				if (length(parsed) > 500) parsed = slice(parsed, 0, 500);
+				for (let r in parsed) push(st.custom_rules, r);
+				lp.save_state(st);
+				restart_if_running(st);
+				return { ok: true, mode: 'custom', added: length(parsed), url: used_url, state: st, runtime: lp.get_runtime_info(st) };
+			}
+
+			// Otherwise add as lightweight remote rule-provider & cache locally immediately
+			let fmt = 'text';
+			let beh = 'classical';
+			if (match(lfname, /\.mrs$/)) {
+				fmt = 'mrs';
+				beh = match(lc(clean_u), /geoip|ipcidr|\/ip\b|_ip\.|-ip\./) ? 'ipcidr' : 'domain';
+			} else if (match(lfname, /\.(yaml|yml)$/)) {
+				fmt = 'yaml';
+				let sample = substr(fs.readfile(tmp) || '', 0, 2048);
+				if (index(sample, 'DOMAIN-SUFFIX,') >= 0 || index(sample, 'IP-CIDR,') >= 0 || index(sample, 'DOMAIN,') >= 0) beh = 'classical';
+				else if (match(lc(clean_u), /geoip|ipcidr|\bip\b/)) beh = 'ipcidr';
+				else beh = 'domain';
+			} else {
+				fmt = 'text';
+				let sample = substr(fs.readfile(tmp) || '', 0, 2048);
+				if (index(sample, 'DOMAIN-SUFFIX,') >= 0 || index(sample, 'DOMAIN,') >= 0 || index(sample, 'DOMAIN-KEYWORD,') >= 0 || index(sample, 'IP-CIDR,') >= 0) {
+					beh = 'classical';
+				} else if (match(sample, /(^|\n)\s*\d+\.\d+\.\d+\.\d+\/\d+/)) {
+					beh = 'ipcidr';
+				} else {
+					beh = 'domain';
+				}
+			}
+
+			let safe_id = lc(replace(nm, /[^a-zA-Z0-9_]/g, ''));
+			if (!length(safe_id)) safe_id = 'gh';
+			safe_id = substr(safe_id, 0, 16) + '_' + sprintf('%x', time() & 0xffff);
+			let dst = `${lp.PATHS.RULES_DIR}/${safe_id}.${fmt}`;
+			fs.rename(tmp, dst);
+
+			// Insert before CN rules so user-imported rules take priority over CN catch-all
+			let inserted = false;
+			let next_rs = [];
+			let new_entry = {
+				id: safe_id,
+				name: nm,
+				behavior: beh,
+				format: fmt,
+				url: used_url,
+				action: act,
+				enabled: true
+			};
+			for (let rs in st.rulesets) {
+				if (!inserted && (rs.id == 'cn' || rs.id == 'cn_ip')) {
+					push(next_rs, new_entry);
+					inserted = true;
+				}
+				push(next_rs, rs);
+			}
+			if (!inserted) push(next_rs, new_entry);
+			st.rulesets = next_rs;
+			lp.save_state(st);
+			restart_if_running(st);
+			return { ok: true, mode: 'ruleset', entry: new_entry, url: used_url, state: st, runtime: lp.get_runtime_info(st) };
+		}
+	},
+
+	apply_preset: {
+		args: { preset: 'whitelist_lite' },
+		call: function(req) {
+			let st = lp.load_state();
+			let pre = lp.make_presets(req.args.preset || 'whitelist_lite');
+			st.rulesets = pre.rulesets;
+			st.settings.final_action = pre.final_action;
+			lp.save_state(st);
+			restart_if_running(st);
+			return { ok: true, state: st, runtime: lp.get_runtime_info(st) };
+		}
+	},
+
+	update_rulesets: {
+		call: function() {
+			let st = lp.load_state();
+			lp.ensure_dirs();
+			let ok_cnt = 0, fail_cnt = 0;
+			let details = [];
+			let mixed = st.settings.mixed_port || 7890;
+			let rt = lp.get_runtime_info(st);
+			for (let rs in st.rulesets) {
+				if (!rs.enabled || !rs.url) continue;
+				let ext = (rs.format == 'yaml' || rs.format == 'text') ? rs.format : 'mrs';
+				let dst = `${lp.PATHS.RULES_DIR}/${rs.id}.${ext}`;
+				let tmp = dst + '.tmp';
+				let cmd = `curl -sSLf --connect-timeout 6 --max-time 20 -o ${shell_quote(tmp)} ${shell_quote(rs.url)} 2>/dev/null`;
+				let rc = system(cmd);
+				if (rc != 0 && rt.running) {
+					rc = system(`curl -sSLf --connect-timeout 6 --max-time 20 -x http://127.0.0.1:${mixed} -o ${shell_quote(tmp)} ${shell_quote(rs.url)} 2>/dev/null`);
+				}
+				let fstat = fs.stat(tmp);
+				if (rc == 0 && fstat && fstat.size > 16) {
+					fs.rename(tmp, dst);
+					ok_cnt++;
+					push(details, `${rs.name}: ${sprintf('%.1fKB', fstat.size / 1024.0)}`);
+				} else {
+					fs.unlink(tmp);
+					fail_cnt++;
+					push(details, `${rs.name}: 失败`);
+				}
+			}
+			if (rt.running && ok_cnt > 0) {
+				system(['/etc/init.d/liteproxy', 'restart']);
+			}
+			return { ok: true, updated: ok_cnt, failed: fail_cnt, details: details, runtime: lp.get_runtime_info(st) };
+		}
+	},
+
+	save_settings: {
+		args: { settings: {} },
+		call: function(req) {
+			let st = lp.load_state();
+			let s = req.args.settings;
+			if (type(s) != 'object') return { ok: false, error: '参数错误' };
+			st.settings.tproxy_enabled = !!s.tproxy_enabled;
+			st.settings.block_quic = !!s.block_quic;
+			if (+s.mem_limit_mb >= 16 && +s.mem_limit_mb <= 256) st.settings.mem_limit_mb = +s.mem_limit_mb;
+			if (+s.mixed_port >= 1024 && +s.mixed_port <= 65000) st.settings.mixed_port = +s.mixed_port;
+			if (+s.tproxy_port >= 1024 && +s.tproxy_port <= 65000) st.settings.tproxy_port = +s.tproxy_port;
+			let sfa = s.final_action;
+			if (sfa == 'DIRECT' || sfa == 'PROXY' || (sfa && substr(sfa, 0, 5) == 'NODE:')) st.settings.final_action = sfa;
+			if (type(s.bypass_lan_ips) == 'array') st.settings.bypass_lan_ips = s.bypass_lan_ips;
+			lp.save_state(st);
+			restart_if_running(st);
+			return { ok: true, state: st, runtime: lp.get_runtime_info(st) };
+		}
+	},
+
+	test_delays: {
+		call: function() {
+			let st = lp.load_state();
+			let rt = lp.get_runtime_info(st);
+			let api_port = st.settings.api_port || 9095;
+			let delays = {};
+			for (let n in st.nodes) {
+				let ms = -1;
+				if (rt.running) {
+					let enc = urlenc(n.name);
+					let p = fs.popen(`curl -s --connect-timeout 2 --max-time 5 "http://127.0.0.1:${api_port}/proxies/${enc}/delay?timeout=4000&url=http://www.gstatic.com/generate_204" 2>/dev/null`);
+					if (p) {
+						let out = p.read('all') || '';
+						p.close();
+						try {
+							let obj = json(out);
+							if (obj && obj.delay > 0) ms = obj.delay;
+						} catch (e) {}
+					}
+				} else {
+					// Fast TCP connect timing via curl when stopped
+					let host = index(n.server, ':') >= 0 ? `[${n.server}]` : n.server;
+					let p = fs.popen(`curl -s -o /dev/null --connect-timeout 2 --max-time 2 -w "%{time_connect}" "http://${host}:${n.port}" 2>/dev/null`);
+					if (p) {
+						let out = trim(p.read('all') || '');
+						p.close();
+						let sec = +out;
+						if (sec > 0) ms = int(sec * 1000);
+					}
+				}
+				n.delay = ms;
+				delays[n.id] = ms;
+			}
+			lp.save_state(st);
+			return { ok: true, delays: delays, state: st };
+		}
+	},
+
+	check_connectivity: {
+		call: function() {
+			let st = lp.load_state();
+			let rt = lp.get_runtime_info(st);
+			let mixed = st.settings.mixed_port || 7890;
+			let targets = [
+				{ name: '百度 (直连)', url: 'https://www.baidu.com', proxy: false },
+				{ name: 'Google (代理)', url: 'https://www.google.com/generate_204', proxy: true },
+				{ name: 'GitHub (代理)', url: 'https://github.com', proxy: true },
+				{ name: 'OpenAI (代理)', url: 'https://api.openai.com', proxy: true }
+			];
+			let results = [];
+			for (let t in targets) {
+				let pflag = (t.proxy && rt.running) ? `-x http://127.0.0.1:${mixed}` : '';
+				let p = fs.popen(`curl -sI ${pflag} --connect-timeout 3 --max-time 5 -o /dev/null -w "%{http_code} %{time_total}" ${shell_quote(t.url)} 2>/dev/null`);
+				let out = p ? trim(p.read('all') || '') : '';
+				if (p) p.close();
+				let parts = split(out, ' ');
+				let code = +(parts[0] || 0);
+				let ms = int((+(parts[1] || 0)) * 1000);
+				push(results, {
+					name: t.name,
+					ok: (code >= 200 && code < 500),
+					code: code,
+					ms: ms
+				});
+			}
+			return { ok: true, results: results };
+		}
+	},
+
+	get_logs: {
+		call: function() {
+			let st = lp.load_state();
+			let log_txt = fs.readfile(lp.PATHS.LOG_PATH) || '';
+			if (!length(trim(log_txt))) {
+				let p = fs.popen('logread | grep -iE "liteproxy|mihomo" | tail -n 50 2>/dev/null');
+				if (p) {
+					log_txt = p.read('all') || '';
+					p.close();
+				}
+			}
+			let lines = split(log_txt, '\n');
+			if (length(lines) > 80) lines = slice(lines, length(lines) - 80);
+			return {
+				ok: true,
+				logs: join('\n', lines),
+				runtime: lp.get_runtime_info(st)
+			};
+		}
+	}
+};
+
+return { 'luci.liteproxy': methods };
