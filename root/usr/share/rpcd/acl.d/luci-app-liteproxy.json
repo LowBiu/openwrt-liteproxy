@@ -3,7 +3,7 @@
 		"description": "Grant ubus access for LiteProxy",
 		"read": {
 			"ubus": {
-				"luci.liteproxy": [ "get_state", "get_logs", "test_delays", "check_connectivity" ]
+				"luci.liteproxy": [ "get_state", "get_logs", "test_delays", "check_connectivity", "check_core_update" ]
 			}
 		},
 		"write": {
@@ -25,7 +25,9 @@
 					"import_github_rule",
 					"apply_preset",
 					"update_rulesets",
-					"save_settings"
+					"save_settings",
+					"update_core",
+					"update_plugin"
 				]
 			}
 		}

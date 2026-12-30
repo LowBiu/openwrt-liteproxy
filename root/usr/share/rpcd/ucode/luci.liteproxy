@@ -58,6 +58,46 @@ function urlenc(s) {
 	return out;
 }
 
+function fetch_mihomo_release(channel, mixed_port, running) {
+	let api_url = (channel == 'alpha')
+		? 'https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/Prerelease-Alpha'
+		: 'https://api.github.com/repos/MetaCubeX/mihomo/releases/latest';
+	let body = '';
+	if (running && mixed_port) {
+		let p1 = fs.popen(`curl -sSL --connect-timeout 6 --max-time 15 -x http://127.0.0.1:${mixed_port} -A "LiteProxy" ${shell_quote(api_url)} 2>/dev/null`);
+		if (p1) { body = p1.read('all') || ''; p1.close(); }
+	}
+	if (!length(trim(body))) {
+		let p2 = fs.popen(`curl -sSL --connect-timeout 6 --max-time 15 -A "LiteProxy" ${shell_quote(api_url)} 2>/dev/null`);
+		if (p2) { body = p2.read('all') || ''; p2.close(); }
+	}
+	if (!length(trim(body))) return null;
+	let rel = null;
+	try { rel = json(body); } catch (e) { return null; }
+	if (type(rel) != 'object' || type(rel.assets) != 'array') return null;
+
+	let arch = lp.detect_mihomo_arch();
+	let prefix = `mihomo-${arch}-`;
+	let best = null;
+	for (let a in rel.assets) {
+		let nm = a.name || '';
+		if (substr(nm, 0, length(prefix)) != prefix) continue;
+		if (!match(nm, /\.gz$/)) continue;
+		if (index(nm, 'go120') >= 0 || index(nm, 'go122') >= 0 || index(nm, 'go123') >= 0) continue;
+		best = a;
+		break;
+	}
+	if (!best) return null;
+	return {
+		tag: rel.tag_name || '',
+		asset_name: best.name,
+		asset_size: best.size || 0,
+		download_url: best.browser_download_url || '',
+		published_at: rel.published_at || '',
+		arch: arch
+	};
+}
+
 const methods = {
 	get_state: {
 		call: function() {
@@ -623,6 +663,147 @@ const methods = {
 				});
 			}
 			return { ok: true, results: results };
+		}
+	},
+
+	check_core_update: {
+		args: { channel: 'stable' },
+		call: function(req) {
+			let st = lp.load_state();
+			let rt = lp.get_runtime_info(st);
+			let ch = (req.args.channel == 'alpha') ? 'alpha' : 'stable';
+			let rel = fetch_mihomo_release(ch, st.settings.mixed_port || 7890, rt.running);
+			if (!rel) {
+				return { ok: false, error: '无法连接 GitHub API 获取最新版本（请先开启代理或稍后重试）', runtime: rt };
+			}
+			return { ok: true, channel: ch, release: rel, runtime: rt };
+		}
+	},
+
+	update_core: {
+		args: { channel: 'stable' },
+		call: function(req) {
+			let st = lp.load_state();
+			let rt = lp.get_runtime_info(st);
+			if (rt.overlay_free_mb > 0 && rt.overlay_free_mb < 35) {
+				return { ok: false, error: `Overlay 剩余空间仅 ${rt.overlay_free_mb} MB，不足 35 MB，已取消内核更新以防写满闪存` };
+			}
+			let ch = (req.args.channel == 'alpha') ? 'alpha' : 'stable';
+			let mixed = st.settings.mixed_port || 7890;
+			let rel = fetch_mihomo_release(ch, mixed, rt.running);
+			if (!rel || !length(rel.download_url)) {
+				return { ok: false, error: '未找到匹配当前架构的最新 mihomo 版本' };
+			}
+
+			let gz_tmp = '/tmp/mihomo_update.gz';
+			let bin_tmp = '/tmp/mihomo_update.bin';
+			fs.unlink(gz_tmp);
+			fs.unlink(bin_tmp);
+
+			let urls = [
+				`https://ghfast.top/${rel.download_url}`,
+				rel.download_url
+			];
+			let dl_ok = false;
+			if (rt.running) {
+				let rc_p = system(`curl -sSLf --connect-timeout 10 --max-time 90 -x http://127.0.0.1:${mixed} -o ${shell_quote(gz_tmp)} ${shell_quote(rel.download_url)} 2>/dev/null`);
+				let fst = fs.stat(gz_tmp);
+				if (rc_p == 0 && fst && fst.size > 1000000) dl_ok = true;
+			}
+			if (!dl_ok) {
+				for (let u in urls) {
+					fs.unlink(gz_tmp);
+					let rc = system(`curl -sSLf --connect-timeout 10 --max-time 90 -o ${shell_quote(gz_tmp)} ${shell_quote(u)} 2>/dev/null`);
+					let fst = fs.stat(gz_tmp);
+					if (rc == 0 && fst && fst.size > 1000000) {
+						dl_ok = true;
+						break;
+					}
+				}
+			}
+			if (!dl_ok) {
+				fs.unlink(gz_tmp);
+				return { ok: false, error: '下载内核失败，请确认网络畅通或先开启代理后重试' };
+			}
+
+			let rc_uz = system(`gunzip -c ${shell_quote(gz_tmp)} > ${shell_quote(bin_tmp)} 2>/dev/null`);
+			fs.unlink(gz_tmp);
+			if (rc_uz != 0) {
+				fs.unlink(bin_tmp);
+				return { ok: false, error: '解压内核文件失败，已保留原内核' };
+			}
+			system(`chmod 755 ${shell_quote(bin_tmp)}`);
+
+			// Safety check 1: executable & version output
+			let vp = fs.popen(`${shell_quote(bin_tmp)} -v 2>&1`);
+			let vout = vp ? trim(vp.read('all') || '') : '';
+			let vrc = vp ? vp.close() : 1;
+			if (vrc != 0 || !length(vout)) {
+				fs.unlink(bin_tmp);
+				return { ok: false, error: '新内核无法运行（架构不匹配或文件损坏），已保留原内核' };
+			}
+
+			// Safety check 2: validate current config with the new core
+			lp.generate_config(st);
+			let tp = fs.popen(`${shell_quote(bin_tmp)} -d /etc/liteproxy -t -f ${lp.PATHS.CONFIG_PATH} 2>&1`);
+			let tout = tp ? trim(tp.read('all') || '') : '';
+			let trc = tp ? tp.close() : 1;
+			if (trc != 0) {
+				fs.unlink(bin_tmp);
+				return { ok: false, error: '新内核未通过当前配置校验（例如不支持现有协议），已自动保留原内核：' + tout };
+			}
+
+			let was_running = rt.running;
+			if (was_running) system(['/etc/init.d/liteproxy', 'stop']);
+			let rc_mv = system(`mv -f ${shell_quote(bin_tmp)} ${shell_quote(lp.PATHS.MIHOMO_BIN)}`);
+			if (rc_mv != 0) {
+				fs.unlink(bin_tmp);
+				if (was_running) system(['/etc/init.d/liteproxy', 'start']);
+				return { ok: false, error: '替换内核文件失败（可能是磁盘空间不足）' };
+			}
+			if (was_running) system(['/etc/init.d/liteproxy', 'start']);
+
+			let new_ver = split(vout, '\n')[0];
+			return {
+				ok: true,
+				version: new_ver,
+				asset: rel.asset_name,
+				runtime: lp.get_runtime_info(st)
+			};
+		}
+	},
+
+	update_plugin: {
+		call: function() {
+			let st = lp.load_state();
+			let rt = lp.get_runtime_info(st);
+			let mixed = st.settings.mixed_port || 7890;
+			let tmp = '/tmp/lp_self_update.sh';
+			fs.unlink(tmp);
+			let urls = [
+				'https://testingcf.jsdelivr.net/gh/LowBiu/openwrt-liteproxy@main/install.sh',
+				'https://ghfast.top/https://raw.githubusercontent.com/LowBiu/openwrt-liteproxy/main/install.sh',
+				'https://raw.githubusercontent.com/LowBiu/openwrt-liteproxy/main/install.sh'
+			];
+			let ok = false;
+			for (let u in urls) {
+				let rc = system(`curl -sSLf --connect-timeout 6 --max-time 20 -o ${shell_quote(tmp)} ${shell_quote(u)} 2>/dev/null`);
+				if (rc != 0 && rt.running) {
+					rc = system(`curl -sSLf --connect-timeout 6 --max-time 20 -x http://127.0.0.1:${mixed} -o ${shell_quote(tmp)} ${shell_quote(u)} 2>/dev/null`);
+				}
+				let head = substr(fs.readfile(tmp) || '', 0, 20);
+				if (rc == 0 && index(head, '#!/bin/sh') >= 0) {
+					ok = true;
+					break;
+				}
+				fs.unlink(tmp);
+			}
+			if (!ok) {
+				return { ok: false, error: '拉取最新插件安装脚本失败，请稍后重试' };
+			}
+			// Run asynchronously so ubus replies cleanly before rpcd restarts
+			system(`(sleep 1; sh ${shell_quote(tmp)} >/tmp/lp_plugin_update.log 2>&1; rm -f ${shell_quote(tmp)}) </dev/null >/dev/null 2>&1 &`);
+			return { ok: true };
 		}
 	},
 

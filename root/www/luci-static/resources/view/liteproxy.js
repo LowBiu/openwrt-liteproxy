@@ -24,6 +24,9 @@ var callSaveSettings = rpc.declare({ object: 'luci.liteproxy', method: 'save_set
 var callTestDelays = rpc.declare({ object: 'luci.liteproxy', method: 'test_delays' });
 var callCheckConn = rpc.declare({ object: 'luci.liteproxy', method: 'check_connectivity' });
 var callGetLogs = rpc.declare({ object: 'luci.liteproxy', method: 'get_logs' });
+var callCheckCoreUpdate = rpc.declare({ object: 'luci.liteproxy', method: 'check_core_update', params: ['channel'] });
+var callUpdateCore = rpc.declare({ object: 'luci.liteproxy', method: 'update_core', params: ['channel'] });
+var callUpdatePlugin = rpc.declare({ object: 'luci.liteproxy', method: 'update_plugin' });
 
 var GITHUB_CATALOG = [
 	{ group: 'MetaCubeX (.mrs 极省内存)', items: [
@@ -110,6 +113,8 @@ return view.extend({
 	rootEl: null,
 	connResults: null,
 	logText: '',
+	coreCheckInfo: null,
+	coreChannel: 'stable',
 	collapsedGroups: null,
 
 	loadCollapsed: function() {
@@ -1110,7 +1115,77 @@ return view.extend({
 			E('pre', { class: 'lp-log' }, this.logText || '点击「刷新日志」查看 LiteProxy 运行日志')
 		]);
 
-		return E('div', {}, [setCard, diagCard]);
+		var rt = this.runtime || {};
+		var chSel = E('select', {
+			class: 'lp-select',
+			style: 'width: auto;',
+			change: function() { self.coreChannel = this.value; }
+		}, [
+			E('option', { value: 'stable', selected: self.coreChannel !== 'alpha' ? 'selected' : null }, '正式版 (Stable · 推荐)'),
+			E('option', { value: 'alpha', selected: self.coreChannel === 'alpha' ? 'selected' : null }, '预览版 (Alpha · 最新特性)')
+		]);
+
+		var relBox = self.coreCheckInfo ? E('div', { class: 'lp-pills', style: 'margin-top: 8px;' }, [
+			E('span', { class: 'lp-pill blue' }, '远程最新: ' + (self.coreCheckInfo.tag || '-')),
+			E('span', { class: 'lp-pill' }, self.coreCheckInfo.asset_name || ''),
+			self.coreCheckInfo.asset_size ? E('span', { class: 'lp-pill' }, '压缩包 ' + fmtSize(self.coreCheckInfo.asset_size)) : ''
+		]) : '';
+
+		var updateCard = E('div', { class: 'lp-card' }, [
+			E('div', { class: 'lp-sec-head' }, [
+				E('h3', { class: 'lp-sec-title' }, '内核与插件一键更新'),
+				E('div', { class: 'lp-row' }, [
+					chSel,
+					E('button', {
+						class: 'lp-btn sm',
+						click: function() {
+							toast('正在查询 MetaCubeX/mihomo 最新版本...');
+							callCheckCoreUpdate(self.coreChannel).then(function(r) {
+								if (!r.ok) { toast(r.error || '查询失败', true); return; }
+								self.coreCheckInfo = r.release;
+								self.runtime = r.runtime;
+								self.rerender();
+								toast('已获取最新版本: ' + r.release.tag);
+							});
+						}
+					}, '检查新版本'),
+					E('button', {
+						class: 'lp-btn sm primary',
+						click: function() {
+							if (!confirm('将从 MetaCubeX/mihomo 下载最新 ' + (self.coreChannel === 'alpha' ? 'Alpha 预览版' : '正式版') + ' 内核，校验当前配置通过后自动替换，是否继续？')) return;
+							toast('正在下载并校验新内核，请稍候（约 10–30 秒）...');
+							callUpdateCore(self.coreChannel).then(function(r) {
+								if (!r.ok) { toast(r.error || '内核更新失败', true); return; }
+								self.runtime = r.runtime;
+								self.coreCheckInfo = null;
+								self.rerender();
+								toast('内核更新成功: ' + r.version);
+							});
+						}
+					}, '一键更新内核'),
+					E('button', {
+						class: 'lp-btn sm',
+						click: function() {
+							if (!confirm('将从 GitHub (LowBiu/openwrt-liteproxy) 拉取最新 LiteProxy 插件代码并自动刷新页面，节点与规则配置会完整保留，是否继续？')) return;
+							toast('正在更新 LiteProxy 插件，约 5 秒后自动刷新...');
+							callUpdatePlugin().then(function(r) {
+								if (!r.ok) { toast(r.error || '更新失败', true); return; }
+								setTimeout(function() { window.location.reload(); }, 5000);
+							});
+						}
+					}, '更新 LiteProxy 插件')
+				])
+			]),
+			E('div', { class: 'lp-pills' }, [
+				E('span', { class: 'lp-pill' }, '当前内核: ' + (rt.core_version || '未知')),
+				E('span', { class: 'lp-pill' }, '架构: ' + (rt.core_arch || 'linux-arm64')),
+				E('span', { class: 'lp-pill ' + ((rt.overlay_free_mb || 0) >= 35 ? 'green' : 'amber') }, '闪存剩余: ' + (rt.overlay_free_mb || 0) + ' MB')
+			]),
+			relBox,
+			E('div', { class: 'lp-hint', style: 'margin-top: 8px;' }, '安全机制：下载后会先检查剩余空间、验证二进制可执行并用新内核校验你当前全部节点与规则配置，全部通过才替换，失败自动保留原内核。')
+		]);
+
+		return E('div', {}, [setCard, updateCard, diagCard]);
 	},
 
 	handleSaveApply: null,

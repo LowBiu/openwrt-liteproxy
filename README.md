@@ -21,7 +21,8 @@
   - **自由 DNS 配置**：独立配置国内直连 DNS、国外代理 DoH/DoT、`Fake-IP` / `Redir-Host` 切换、跳过域名、IPv6（AAAA）开关与局域网 53 端口劫持（关闭代理秒还原，不改系统 `dnsmasq`）。
 - **纯 `nftables` 独立隔离，兼容硬件加速**
   - 使用独立 `table inet liteproxy` 处理 TProxy（TCP + UDP）与 DNS 劫持，不修改 `/etc/config/firewall` 和 `fw4`，兼容 MediaTek Filogic（如 MT7981 / Cudy TR3000）等硬件卸载；关闭即彻底清理所有规则；
-  - 自动适配 Argon 深色/浅色主题与手机浏览器响应式布局。
+  - 自动适配 Argon 深色/浅色主题与手机浏览器响应式布局；
+  - **内置一键更新**：支持在网页端自动识别 CPU 架构检查并安全更新 `mihomo` 内核（下载后先校验配置通过才替换，失败保留旧内核）以及一键拉取最新 LiteProxy 插件代码。
 
 ## 系统要求
 

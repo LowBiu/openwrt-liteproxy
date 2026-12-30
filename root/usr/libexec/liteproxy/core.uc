@@ -1091,6 +1091,20 @@ function generate_config(st) {
 	return mihomo_cfg;
 }
 
+function detect_mihomo_arch() {
+	let p = fs.popen('uname -m 2>/dev/null');
+	let m = p ? trim(p.read('all') || '') : '';
+	if (p) p.close();
+	if (m == 'aarch64' || m == 'arm64') return 'linux-arm64';
+	if (m == 'x86_64' || m == 'amd64') return 'linux-amd64-compatible';
+	if (substr(m, 0, 5) == 'armv7') return 'linux-armv7';
+	if (substr(m, 0, 5) == 'armv6') return 'linux-armv6';
+	if (m == 'mipsel' || m == 'mipsle') return 'linux-mipsle-softfloat';
+	if (m == 'mips') return 'linux-mips-softfloat';
+	if (m == 'riscv64') return 'linux-riscv64';
+	return 'linux-arm64';
+}
+
 function get_runtime_info(st) {
 	let pid = null;
 	let rss_kb = 0;
@@ -1137,13 +1151,32 @@ function get_runtime_info(st) {
 		rule_sizes[rs.id] = st_f ? st_f.size : 0;
 	}
 
+	let core_ver = '未安装';
+	let vp = fs.popen(`${MIHOMO_BIN} -v 2>/dev/null | head -n 1`);
+	if (vp) {
+		let vout = trim(vp.read('all') || '');
+		vp.close();
+		if (length(vout)) core_ver = vout;
+	}
+
+	let overlay_free_mb = 0;
+	let dfp = fs.popen("df -m /overlay 2>/dev/null | awk 'NR==2{print $4}'");
+	if (dfp) {
+		let dfout = trim(dfp.read('all') || '');
+		dfp.close();
+		if (length(dfout)) overlay_free_mb = +dfout;
+	}
+
 	return {
 		running: pid != null,
 		pid: pid || 0,
 		rss_mb: pid ? +(sprintf('%.1f', rss_kb / 1024.0)) : 0,
 		nft_active: nft_active,
 		connections: connections,
-		rule_sizes: rule_sizes
+		rule_sizes: rule_sizes,
+		core_version: core_ver,
+		core_arch: detect_mihomo_arch(),
+		overlay_free_mb: overlay_free_mb
 	};
 }
 
@@ -1162,5 +1195,6 @@ export {
 	normalize_github_url,
 	parse_shadowrocket_rules,
 	generate_config,
+	detect_mihomo_arch,
 	get_runtime_info
 };
