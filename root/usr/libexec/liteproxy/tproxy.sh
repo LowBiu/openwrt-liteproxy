@@ -10,6 +10,8 @@ stop_rules() {
 	nft delete table inet "$TABLE" 2>/dev/null || true
 	while ip rule del fwmark "$FWMARK" table "$RT_TABLE" 2>/dev/null; do :; done
 	ip route flush table "$RT_TABLE" 2>/dev/null || true
+	while ip -6 rule del fwmark "$FWMARK" table "$RT_TABLE" 2>/dev/null; do :; done
+	ip -6 route flush table "$RT_TABLE" 2>/dev/null || true
 }
 
 start_rules() {
@@ -22,6 +24,7 @@ start_rules() {
 	DNS_PORT="${DNS_PORT:-1053}"
 	BLOCK_QUIC="${BLOCK_QUIC:-1}"
 	BYPASS_IPS="${BYPASS_IPS:-}"
+	IPV6_ENABLE="${IPV6_ENABLE:-0}"
 
 	if [ "$TPROXY_ENABLED" != "1" ] && [ "$DNS_HIJACK" != "1" ]; then
 		return 0
@@ -30,6 +33,10 @@ start_rules() {
 	if [ "$TPROXY_ENABLED" = "1" ]; then
 		ip rule add fwmark "$FWMARK" table "$RT_TABLE" pref 100
 		ip route replace local 0.0.0.0/0 dev lo table "$RT_TABLE"
+		if [ "$IPV6_ENABLE" = "1" ]; then
+			ip -6 rule add fwmark "$FWMARK" table "$RT_TABLE" pref 100
+			ip -6 route replace local ::/0 dev lo table "$RT_TABLE"
+		fi
 	fi
 
 	NFT_FILE="/var/run/liteproxy/rules.nft"
@@ -58,14 +65,21 @@ start_rules() {
 			echo "    type filter hook prerouting priority mangle; policy accept;"
 			echo "    meta mark $ROUTING_MARK return"
 			echo "    iifname \"lo\" meta mark $FWMARK meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:$TPROXY_PORT accept"
+			if [ "$IPV6_ENABLE" = "1" ]; then
+				echo "    iifname \"lo\" meta mark $FWMARK meta l4proto { tcp, udp } tproxy ip6 to [::1]:$TPROXY_PORT accept"
+			fi
 			echo "    iifname != \"br-lan\" return"
 			[ -n "$BYPASS_IPS" ] && echo "    ip saddr @bypass_ips return"
 			echo "    meta l4proto { tcp, udp } th dport 53 return"
 			echo "    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } return"
+			echo "    ip6 daddr { ::1/128, fc00::/7, fe80::/10, ff00::/8 } return"
 			if [ "$BLOCK_QUIC" = "1" ]; then
 				echo "    udp dport 443 reject"
 			fi
-			echo "    meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:$TPROXY_PORT meta mark set $FWMARK accept"
+			echo "    meta nfproto ipv4 meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:$TPROXY_PORT meta mark set $FWMARK accept"
+			if [ "$IPV6_ENABLE" = "1" ]; then
+				echo "    meta nfproto ipv6 meta l4proto { tcp, udp } tproxy ip6 to [::1]:$TPROXY_PORT meta mark set $FWMARK accept"
+			fi
 			echo "  }"
 
 			echo "  chain output {"

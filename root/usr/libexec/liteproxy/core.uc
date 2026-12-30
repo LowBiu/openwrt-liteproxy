@@ -216,8 +216,7 @@ function load_state() {
 
 function urldec(s) {
 	if (s == null) return '';
-	s = replace(s + '', /\+/g, ' ');
-	return replace(s, /%([0-9a-fA-F]{2})/g, function(m, h) {
+	return replace(s + '', /%([0-9a-fA-F]{2})/g, function(m, h) {
 		return chr(hex(h));
 	});
 }
@@ -387,6 +386,9 @@ function parse_uri(raw_line) {
 				let ropts = {};
 				if (q.pbk) ropts['public-key'] = q.pbk;
 				if (q.sid != null && length(q.sid)) ropts['short-id'] = q.sid;
+				if (is_truthy(q['support-x25519mlkem768']) || is_truthy(q.support_x25519mlkem768) || (q.pqv && length(q.pqv))) {
+					ropts['support-x25519mlkem768'] = true;
+				}
 				cfg['reality-opts'] = ropts;
 				push(badge_parts, 'Reality');
 			} else {
@@ -1038,7 +1040,7 @@ function generate_config(st) {
 		'allow-lan': true,
 		mode: (st.mode == 'global' || st.mode == 'direct') ? st.mode : 'rule',
 		'log-level': 'warning',
-		ipv6: !!d.ipv6,
+		ipv6: true,
 		'routing-mark': 255,
 		'unified-delay': true,
 		'tcp-concurrent': true,
